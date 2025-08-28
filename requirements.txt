@@ -1,0 +1,6 @@
+hyperliquid-python-sdk>=0.4.0
+pydantic>=2.7.0
+pytz>=2024.1
+python-dotenv>=1.0.1
+PyYAML>=6.0.1
+eth-account>=0.10.0

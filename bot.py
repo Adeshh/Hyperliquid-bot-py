@@ -1,0 +1,746 @@
+import asyncio
+import math
+import os
+import signal
+import sys
+from datetime import datetime, timedelta
+from typing import Optional
+
+import pytz
+import yaml
+from dotenv import load_dotenv
+from eth_account import Account
+from eth_account.signers.local import LocalAccount
+
+# Hyperliquid SDK imports
+from hyperliquid.info import Info
+from hyperliquid.exchange import Exchange
+from hyperliquid.utils import constants
+
+
+IST_TZ = pytz.timezone("Asia/Kolkata")
+UTC_TZ = pytz.utc
+
+# Override testnet URL since SDK's is incorrect
+TESTNET_URL = "https://api.hyperliquid-testnet.xyz"  # Updated to match your screenshot
+
+# ANSI color codes
+GREEN = "\033[32m"
+RED = "\033[31m"
+YELLOW = "\033[33m"
+BLUE = "\033[34m"
+MAGENTA = "\033[35m"
+CYAN = "\033[36m"
+RESET = "\033[0m"
+
+
+class GracefulExit(Exception):
+    pass
+
+
+def install_signal_handlers():
+    def _handler(signum, frame):
+        raise GracefulExit()
+
+    signal.signal(signal.SIGINT, _handler)
+    signal.signal(signal.SIGTERM, _handler)
+
+
+def parse_bool_env(value: str, default: bool = False) -> bool:
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def env_float(name: str, default: float) -> float:
+    v = os.getenv(name)
+    try:
+        return float(v) if v is not None and v != "" else default
+    except Exception:
+        return default
+
+
+def env_int(name: str, default: int) -> int:
+    v = os.getenv(name)
+    try:
+        return int(v) if v is not None and v != "" else default
+    except Exception:
+        return default
+
+
+def load_config_file(path: str = "config.yaml") -> dict:
+    try:
+        with open(path, "r") as f:
+            return yaml.safe_load(f) or {}
+    except Exception:
+        return {}
+
+
+def ist_clock_today(time_str: str) -> datetime:
+    now_ist = datetime.now(IST_TZ)
+    hour, minute = map(int, time_str.split(":"))
+    dt = now_ist.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if dt < now_ist:
+        dt = dt + timedelta(days=1)
+    return dt
+
+
+def ist_to_utc(dt_ist: datetime) -> datetime:
+    return dt_ist.astimezone(UTC_TZ)
+
+
+def log_info(msg: str):
+    now = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{BLUE}[{now}] INFO: {msg}{RESET}")
+
+
+def log_price(msg: str):
+    now = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{CYAN}[{now}] PRICE: {msg}{RESET}")
+
+
+def log_order(msg: str):
+    now = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{YELLOW}[{now}] ORDER: {msg}{RESET}")
+
+
+def log_fill(msg: str):
+    now = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{GREEN}[{now}] FILL: {msg}{RESET}")
+
+
+def log_pnl(msg: str):
+    now = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{MAGENTA}[{now}] PNL: {msg}{RESET}")
+
+
+def log_error(msg: str):
+    now = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{RED}[{now}] ERROR: {msg}{RESET}")
+
+
+def log_debug(msg: str):
+    # Only print debug logs when HL_DEBUG is truthy
+    if os.getenv("HL_DEBUG", "").strip().lower() not in {"1", "true", "yes", "y", "on"}:
+        return
+    now = datetime.now(IST_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{YELLOW}[{now}] DEBUG: {msg}{RESET}")
+
+
+class HLClient:
+    def __init__(self, account_address: str, secret_key: str, balance_check_address: str = None, use_testnet: bool = False):
+        base_url = TESTNET_URL if use_testnet else constants.MAINNET_API_URL
+        log_debug(f"Using API URL: {base_url}")
+        
+        self.info = Info(base_url, skip_ws=True)
+        
+        # Create LocalAccount wallet from private key
+        wallet: LocalAccount = Account.from_key(secret_key)
+        if wallet.address.lower() != account_address.lower():
+            raise ValueError("Account address does not match private key")
+            
+        # Initialize Exchange with wallet and base_url
+        self.exchange = Exchange(wallet=wallet, base_url=base_url)
+        self.wallet_address = wallet.address
+        # Address to check balance from (could be different from signing wallet)
+        self.balance_check_address = balance_check_address or wallet.address
+        log_debug(f"Signing wallet address: {self.wallet_address}")
+        log_debug(f"Balance check address: {self.balance_check_address}")
+        
+        log_info(f"Connected to {'testnet' if use_testnet else 'mainnet'}")
+
+    def get_position_szi(self, coin: str) -> float:
+        try:
+            st = self.info.user_state(self.balance_check_address)
+            positions = st.get("assetPositions", []) if isinstance(st, dict) else []
+            for ap in positions:
+                pos = ap.get("position", {}) if isinstance(ap, dict) else {}
+                if pos.get("coin") == coin:
+                    szi = float(pos.get("szi", 0.0))
+                    return szi
+            return 0.0
+        except Exception:
+            return 0.0
+
+    def _format_order(self, coin: str, is_buy: bool, sz: float, limit_px: float, reduce_only: bool = False):
+        if coin == "ETH":
+            formatted_sz = round_to_eth_precision(sz)
+            formatted_px = round_to_eth_tick(limit_px)
+        else:
+            formatted_sz = float(format_price_size(sz, 6))
+            formatted_px = float(format_price_size(limit_px, 2))
+        return {
+            "coin": coin,
+            "is_buy": is_buy,
+            "sz": formatted_sz,
+            "limit_px": formatted_px,
+            "order_type": {"limit": {"tif": "Gtc"}},
+            "reduce_only": reduce_only,
+        }, formatted_sz, formatted_px
+
+    def is_order_open(self, oid: int) -> bool:
+        try:
+            if hasattr(self.info, "open_orders"):
+                oo = self.info.open_orders(self.wallet_address)
+                if isinstance(oo, list):
+                    for o in oo:
+                        if (o.get("oid") or o.get("orderId") or o.get("order_id")) == oid:
+                            return True
+            return False
+        except Exception:
+            return False
+
+    def place_exit(self, coin: str, is_buy: bool, sz: float, px: float, tpsl: str = "tp") -> Optional[int]:
+        # Use trigger orders for exits to avoid reduce-only rejections
+        if coin == "ETH":
+            fpx = round_to_eth_tick(px)
+            fsz = round_to_eth_precision(sz)
+        else:
+            fpx = float(format_price_size(px, 2))
+            fsz = float(format_price_size(sz, 6))
+        side = "BUY" if is_buy else "SELL"
+        order = {
+            "coin": coin,
+            "is_buy": is_buy,
+            "sz": fsz,
+            "limit_px": fpx,  # HL requires limit_px even for trigger orders in request type
+            "order_type": {"trigger": {"triggerPx": fpx, "isMarket": False, "tpsl": tpsl}},
+            "reduce_only": True,
+        }
+        log_order(f"Placing {tpsl.upper()} trigger {side}: {fsz} {coin} @ {fpx}")
+        try:
+            resp = self.exchange.bulk_orders([order]) if hasattr(self.exchange, "bulk_orders") else self.exchange.order(order)
+            log_order(f"Exit response: {resp}")
+            if isinstance(resp, dict) and resp.get("status") == "ok":
+                data = resp.get("response", {}).get("data", {})
+                statuses = data.get("statuses", [])
+                if statuses and isinstance(statuses[0], dict):
+                    if "resting" in statuses[0]:
+                        return statuses[0]["resting"]["oid"]
+        except Exception as e:
+            log_error(f"Exit order failed: {e}")
+        return None
+
+    def get_mark_price(self, asset: str) -> float:
+        try:
+            # Get L2 snapshot
+            l2_data = self.info.l2_snapshot(asset)
+            if not l2_data or "levels" not in l2_data:
+                log_error(f"No L2 data for {asset}")
+                return 0.0
+                
+            # Get best bid/ask from levels
+            levels = l2_data["levels"]
+            if len(levels) < 2:
+                log_error(f"Incomplete L2 data for {asset}: {levels}")
+                return 0.0
+                
+            # Best bid is first entry in levels[0]
+            # Best ask is first entry in levels[1]
+            bid = float(levels[0][0]["px"]) if levels[0] else 0.0
+            ask = float(levels[1][0]["px"]) if levels[1] else 0.0
+            
+            if bid and ask:
+                # Use mid price
+                return (bid + ask) / 2.0
+            elif bid:
+                return bid
+            elif ask:
+                return ask
+                
+            log_error(f"No bid/ask prices in L2 data for {asset}")
+            return 0.0
+        except Exception as e:
+            log_error(f"Error fetching mark price: {e}")
+            return 0.0
+
+    def get_equity_usd(self, address: str) -> float:
+        try:
+            # Use the balance check address (could be main account, not API wallet)
+            st = self.info.user_state(self.balance_check_address)
+            log_debug(f"User state response for {self.balance_check_address}: {st}")
+            
+            if isinstance(st, dict):
+                if "equity" in st:
+                    equity = float(st["equity"])
+                    log_debug(f"Found equity: ${equity}")
+                    return equity
+                if "marginSummary" in st and "accountValue" in st["marginSummary"]:
+                    equity = float(st["marginSummary"]["accountValue"])
+                    log_debug(f"Found account value (marginSummary): ${equity}")
+                    return equity
+                if "crossMarginSummary" in st and "accountValue" in st["crossMarginSummary"]:
+                    equity = float(st["crossMarginSummary"]["accountValue"])
+                    log_debug(f"Found account value (crossMarginSummary): ${equity}")
+                    return equity
+                    
+            log_error(f"No equity found in user state: {st}")
+            return 0.0
+        except Exception as e:
+            log_error(f"Error fetching equity: {e}")
+            return 0.0
+
+    def place_limit(self, coin: str, is_buy: bool, sz: float, limit_px: float, reduce_only: bool = False):
+        # Build formatted order and validate notional
+        order, formatted_sz, formatted_px = self._format_order(coin, is_buy, sz, limit_px, reduce_only)
+        if not validate_order_value(formatted_px, formatted_sz, 10.0):
+            notional = formatted_px * formatted_sz
+            log_error(f"Order value ${notional:.2f} below $10 minimum requirement")
+            return None
+        side = "BUY" if is_buy else "SELL"
+        log_order(f"Placing {side} order: {formatted_sz} {coin} @ {formatted_px} USD (notional: ${(formatted_px * formatted_sz):.2f})")
+        log_debug(f"Order payload: {order}")
+        
+        # Prefer dict-based bulk_orders API (stable across SDK versions)
+        if hasattr(self.exchange, "bulk_orders"):
+            return self.exchange.bulk_orders([order])
+        # Fallback: try dict-based single order
+        try:
+            return self.exchange.order(order)
+        except TypeError:
+            # Fallback to positional signature if dict form unsupported
+            try:
+                return self.exchange.order(coin, is_buy, formatted_sz, formatted_px, {"limit": {"tif": "Gtc"}}, reduce_only)
+            except Exception as e:
+                log_error(f"Order placement failed: {e}")
+                raise
+
+    def cancel_all(self):
+        try:
+            log_info("Cancelling all open orders...")
+            # Check if cancel_all exists
+            if hasattr(self.exchange, "cancel_all"):
+                return self.exchange.cancel_all()
+            # Try bulk cancel variants commonly available in SDK
+            if hasattr(self.exchange, "bulk_cancel"):
+                try:
+                    return self.exchange.bulk_cancel()
+                except TypeError:
+                    # Some SDK versions may require arguments. Best-effort fallback via info API
+                    pass
+            if hasattr(self.exchange, "bulk_cancel_by_cloid"):
+                try:
+                    return self.exchange.bulk_cancel_by_cloid([])
+                except TypeError:
+                    pass
+            # Last resort: fetch open orders and cancel individually if possible
+            try:
+                if hasattr(self.info, "open_orders"):
+                    oo = self.info.open_orders(self.wallet_address)
+                    log_debug(f"Open orders: {oo}")
+                    if isinstance(oo, list) and hasattr(self.exchange, "cancel"):
+                        for o in oo:
+                            coin = o.get("coin") or o.get("asset")
+                            is_buy = o.get("isBuy") if "isBuy" in o else o.get("is_buy")
+                            oid = o.get("oid") or o.get("orderId") or o.get("order_id")
+                            if coin is not None and is_buy is not None and oid is not None:
+                                try:
+                                    self.exchange.cancel(coin, bool(is_buy), oid)
+                                except Exception as ce:
+                                    log_debug(f"Cancel failed for {coin} {oid}: {ce}")
+                        return True
+            except Exception as e:
+                log_debug(f"Fallback cancel via open_orders failed: {e}")
+            log_error("No cancel method found on exchange")
+            return None
+        except Exception as e:
+            log_error(f"Error cancelling orders: {e}")
+            return None
+
+
+async def wait_until(ts_utc: datetime):
+    while datetime.now(UTC_TZ) < ts_utc:
+        await asyncio.sleep(0.5)
+
+
+def compute_position_size_usd(position_size_mode: str, position_size_percent: float, position_size_usd: float, equity_usd: float) -> float:
+    if position_size_mode == "fixed_usd":
+        size = max(0.0, position_size_usd)
+        log_debug(f"Using fixed USD size: ${size}")
+        return size
+        
+    percent = max(0.0, min(98.0, position_size_percent))
+    size = equity_usd * (percent / 100.0)
+    log_debug(f"Using {percent}% of ${equity_usd} equity = ${size}")
+    return size
+
+
+def compute_qty_from_usd(notional_usd: float, price: float, leverage: int) -> float:
+    if price <= 0 or leverage <= 0:
+        return 0.0
+    qty = (notional_usd * leverage) / price
+    log_debug(f"Computing quantity: ${notional_usd} * {leverage}x / ${price} = {qty}")
+    return qty
+
+
+def round_qty(sz: float, step: float = 1e-6) -> float:
+    rounded = math.floor(sz / step) * step
+    log_debug(f"Rounding {sz} to {rounded} (step={step})")
+    return rounded
+
+def round_to_eth_precision(sz: float) -> float:
+    """Round size to ETH precision (4 decimal places as per szDecimals)"""
+    rounded = round(sz, 4)  # ETH has szDecimals: 4
+    log_debug(f"Rounding ETH size {sz} to {rounded} (4 decimals)")
+    return rounded
+
+def round_to_eth_tick(price: float) -> float:
+    """Round price to ETH tick size (0.1 for ETH futures)"""
+    # ETH futures use 0.1 tick size
+    tick_size = 0.1
+    rounded = round(price / tick_size) * tick_size
+    log_debug(f"Rounding ETH price {price} to {rounded} (tick: {tick_size})")
+    return rounded
+
+def format_price_size(value: float, decimals: int = 6) -> str:
+    """Format price/size to avoid trailing zeros (Hyperliquid requirement)"""
+    # Round to specified decimals, then remove trailing zeros
+    formatted = f"{value:.{decimals}f}".rstrip('0').rstrip('.')
+    return formatted
+
+def validate_order_value(price: float, size: float, min_value: float = 10.0) -> bool:
+    """Validate that order meets minimum notional value requirement"""
+    notional = price * size
+    return notional >= min_value
+
+
+def compute_trade_loss_usd(is_long: bool, entry_px: float, sl_px: float, qty: float) -> float:
+    """Compute loss in USD for a position that exited at stop-loss."""
+    if qty <= 0 or entry_px <= 0 or sl_px <= 0:
+        return 0.0
+    if is_long:
+        pnl = (sl_px - entry_px) * qty
+    else:
+        pnl = (entry_px - sl_px) * qty
+    return abs(pnl) if pnl < 0 else 0.0
+
+
+async def place_with_repricing(client: HLClient, coin: str, is_buy: bool, sz: float, px: float, reprice_interval_sec: int, reprice_step_percent: float):
+    price = px
+    side = "BUY" if is_buy else "SELL"
+    # Place initial order
+    resp = client.place_limit(coin, is_buy, sz, price, reduce_only=False)
+    if not (isinstance(resp, dict) and resp.get("status") == "ok"):
+        log_error(f"{side} order failed to place: {resp}")
+        return None
+    data = resp.get("response", {}).get("data", {})
+    statuses = data.get("statuses", [])
+    if not statuses or not isinstance(statuses[0], dict):
+        log_error(f"{side} order unexpected response: {resp}")
+        return None
+
+    # If filled immediately, return
+    if "resting" not in statuses[0]:
+        log_order(f"✅ {side} order filled immediately")
+        return resp
+
+    oid = statuses[0]["resting"]["oid"]
+    log_order(f"✅ {side} order resting (oid={oid})")
+
+    # Reprice loop: modify the SAME oid every interval until it disappears (filled) or max cycles
+    max_cycles = 60  # 2 minutes at 2s default
+    for i in range(max_cycles):
+        await asyncio.sleep(reprice_interval_sec)
+        # If order no longer open, confirm via position delta and stop
+        if not client.is_order_open(oid):
+            pos_szi = client.get_position_szi(coin)
+            log_debug(f"oid={oid} no longer open; current position szi={pos_szi}")
+            log_fill(f"Order oid={oid} filled")
+            return {"filled": True, "oid": oid}
+        # compute new price
+        step = reprice_step_percent / 100.0
+        new_price = price * (1.0 + step) if is_buy else price * (1.0 - step)
+        # round to tick
+        new_price = round_to_eth_tick(new_price) if coin == "ETH" else float(format_price_size(new_price, 2))
+        try:
+            client.exchange.modify_order(
+                oid=oid,
+                name=coin,
+                is_buy=is_buy,
+                sz=sz,
+                limit_px=new_price,
+                order_type={"limit": {"tif": "Gtc"}},
+                reduce_only=False,
+            )
+            log_order(f"Repriced oid={oid}: {price:.2f} -> {new_price:.2f}")
+            price = new_price
+        except Exception as e:
+            log_error(f"Modify failed for oid={oid}: {e}")
+            # Check if filled in the meantime
+            if not client.is_order_open(oid):
+                log_fill(f"Order oid={oid} filled during modify")
+                return {"filled": True, "oid": oid}
+            return None
+    log_error(f"Repricing timed out for oid={oid}")
+    return None
+
+async def place_exits_and_wait(client: HLClient, coin: str, position_is_long: bool, qty: float, entry_px: float, sl_px: float, tp_px: float, poll_interval: float = 1.5):
+    # Ensure we actually have a position and get its side from the exchange (source of truth)
+    max_wait_detect = 5
+    actual_side = None
+    for _ in range(max_wait_detect):
+        szi = client.get_position_szi(coin)
+        if abs(szi) > 0:
+            actual_side = "long" if szi > 0 else "short"
+            break
+        await asyncio.sleep(poll_interval)
+    if actual_side is None:
+        log_error("No live position detected after entry; skipping exits")
+        return "ambiguous"
+
+    # Build exits according to ACTUAL position side
+    if actual_side == "long":
+        tp_oid = client.place_exit(coin, False, qty, tp_px, tpsl="tp")  # sell tp
+        sl_oid = client.place_exit(coin, False, qty, sl_px, tpsl="sl")  # sell sl
+    else:
+        tp_oid = client.place_exit(coin, True, qty, tp_px, tpsl="tp")   # buy tp
+        sl_oid = client.place_exit(coin, True, qty, sl_px, tpsl="sl")   # buy sl
+    log_debug(f"Exit oids -> TP: {tp_oid}, SL: {sl_oid}")
+
+    # If exits rejected (e.g., reduce-only would increase), retry a few times with fresh side read
+    retries = 3
+    while (tp_oid is None or sl_oid is None) and retries > 0:
+        await asyncio.sleep(poll_interval)
+        szi = client.get_position_szi(coin)
+        side_now = "long" if szi > 0 else ("short" if szi < 0 else None)
+        if side_now is None:
+            log_error("Position vanished while placing exits; treating as SL/flat")
+            return "sl"
+        if tp_oid is None:
+            tp_oid = client.place_exit(coin, False if side_now == "long" else True, qty, tp_px)
+        if sl_oid is None:
+            sl_oid = client.place_exit(coin, False if side_now == "long" else True, qty, sl_px)
+        retries -= 1
+    
+    # Poll until one fills
+    while True:
+        await asyncio.sleep(poll_interval)
+        szi = client.get_position_szi(coin)
+        # If flat -> one of the exits filled; infer TP/SL by current price relative to targets
+        if abs(szi) == 0:
+            px = client.get_mark_price(coin)
+            if actual_side == "long":
+                if px >= round_to_eth_tick(tp_px) if coin == "ETH" else px >= tp_px:
+                    return "tp", 0.0
+                else:
+                    loss = compute_trade_loss_usd(True, entry_px, sl_px, qty)
+                    return "sl", loss
+            else:
+                if px <= round_to_eth_tick(tp_px) if coin == "ETH" else px <= tp_px:
+                    return "tp", 0.0
+                else:
+                    loss = compute_trade_loss_usd(False, entry_px, sl_px, qty)
+                    return "sl", loss
+        # Otherwise still in position; continue waiting
+
+
+async def run_bot():
+    load_dotenv()
+
+    cfg = load_config_file("config.yaml")
+
+    # Required credentials (env-only per your request)
+    account_address = os.getenv("HL_ACCOUNT_ADDRESS", "").strip()
+    secret_key = os.getenv("HL_SECRET_KEY", "").strip()
+    # Optional: separate main account for balance checking (if using API wallet)
+    main_account_address = os.getenv("HL_MAIN_ACCOUNT_ADDRESS", "").strip()
+    if not account_address or not secret_key:
+        log_error("Missing HL_ACCOUNT_ADDRESS or HL_SECRET_KEY in .env")
+        return
+    
+    # Use main account address for balance checking if provided, otherwise use API wallet address
+    balance_check_address = main_account_address if main_account_address else account_address
+    log_info(f"Using API wallet: {account_address}")
+    if main_account_address:
+        log_info(f"Checking balance from main account: {main_account_address}")
+    else:
+        log_info(f"Checking balance from API wallet: {account_address}")
+
+    # Session and toggles: .env first, fallback to config.yaml
+    start_time_ist = os.getenv("HL_START_TIME_IST") or cfg.get("session", {}).get("start_time_ist", "19:00")
+    stop_time_ist = os.getenv("HL_STOP_TIME_IST") or cfg.get("session", {}).get("stop_time_ist", "23:00")
+    instrument = os.getenv("HL_INSTRUMENT") or cfg.get("session", {}).get("instrument", "BTC")
+    use_testnet = parse_bool_env(os.getenv("HL_TESTNET"), bool(cfg.get("session", {}).get("testnet", False)))
+
+    # Risk and sizing
+    leverage = env_int("HL_LEVERAGE", int(cfg.get("risk", {}).get("leverage", 10)))
+    max_loss_usd = env_float("HL_MAX_LOSS_USD", float(cfg.get("risk", {}).get("max_loss_usd", 100.0)))
+    size_mode = os.getenv("HL_SIZE_MODE") or cfg.get("risk", {}).get("position_size_mode", "percent_equity")
+    size_percent = env_float("HL_SIZE_PERCENT", float(cfg.get("risk", {}).get("position_size_percent", 2.0)))
+    size_usd = env_float("HL_SIZE_USD", float(cfg.get("risk", {}).get("position_size_usd", 0.0)))
+
+    # Strategy
+    buffer_percent = env_float("HL_BUFFER_PERCENT", float(cfg.get("strategy", {}).get("buffer_percent", 3.0)))
+    stop_loss_percent = env_float("HL_STOP_LOSS_PERCENT", float(cfg.get("strategy", {}).get("stop_loss_percent", 1.0)))
+    take_profit_percent = env_float("HL_TAKE_PROFIT_PERCENT", float(cfg.get("strategy", {}).get("take_profit_percent", 2.0)))
+
+    # Execution
+    reprice_interval_sec = env_int("HL_REPRICE_INTERVAL_SEC", int(cfg.get("execution", {}).get("reprice_interval_sec", 2)))
+    reprice_step_percent = env_float("HL_REPRICE_STEP_PERCENT", float(cfg.get("execution", {}).get("reprice_step_percent", 0.05)))
+
+    # Log config
+    log_info(f"Trading {instrument} with {leverage}x leverage")
+    log_info(f"Position sizing: {size_mode} ({size_percent}% equity or ${size_usd})")
+    log_info(f"Buffer: {buffer_percent}%, SL: {stop_loss_percent}%, TP: {take_profit_percent}%")
+    log_info(f"Max loss: ${max_loss_usd}")
+    log_info(f"Reprice every {reprice_interval_sec}s by {reprice_step_percent}%")
+
+    install_signal_handlers()
+
+    start_ist = ist_clock_today(start_time_ist)
+    stop_ist = ist_clock_today(stop_time_ist)
+    if stop_ist <= start_ist:
+        stop_ist = stop_ist + timedelta(days=1)
+
+    start_utc = ist_to_utc(start_ist)
+    stop_utc = ist_to_utc(stop_ist)
+
+    client = HLClient(account_address, secret_key, balance_check_address, use_testnet=use_testnet)
+
+    log_info(f"Waiting until start time IST {start_ist.strftime('%Y-%m-%d %H:%M:%S')} ...")
+    await wait_until(start_utc)
+
+    # Capture P once for session
+    P = client.get_mark_price(instrument)
+    if P <= 0:
+        log_error("Failed to fetch initial price P.")
+        return
+    buy_trigger = P * (1.0 + buffer_percent / 100.0)
+    sell_trigger = P * (1.0 - buffer_percent / 100.0)
+
+
+
+    realized_pnl_usd = 0.0
+
+    in_position = False
+    position_is_long: Optional[bool] = None
+    entry_price: Optional[float] = None
+    qty: float = 0.0
+
+    # Log session parameters once
+    log_info("═" * 60)
+    log_info("SESSION PARAMETERS:")
+    log_info(f"  Reference Price (P): ${P:.2f}")
+    log_info(f"  Buy Trigger:         ${buy_trigger:.2f} (P + {buffer_percent}%)")
+    log_info(f"  Sell Trigger:        ${sell_trigger:.2f} (P - {buffer_percent}%)")
+    log_info(f"  Stop Loss:           {stop_loss_percent}% from entry")
+    log_info(f"  Take Profit:         {take_profit_percent}% from entry")
+    log_info("═" * 60)
+    log_info("Waiting for trigger price to be reached...")
+
+    try:
+        while datetime.now(UTC_TZ) < stop_utc:
+            if realized_pnl_usd <= -max_loss_usd:
+                log_error("Max loss limit reached. Stopping.")
+                break
+
+            px = client.get_mark_price(instrument)
+            
+            if not in_position:
+                if px >= buy_trigger:
+                    log_price(f"🔥 BUY TRIGGER HIT! Price: ${px:.2f} >= ${buy_trigger:.2f}")
+                    equity = client.get_equity_usd(balance_check_address)
+                    log_info(f"Current equity: ${equity:.2f}")
+                    notional = compute_position_size_usd(size_mode, size_percent, size_usd, equity)
+                    raw_qty = compute_qty_from_usd(notional, px, leverage)
+                    qty = round_to_eth_precision(raw_qty) if instrument == "ETH" else round_qty(raw_qty)
+                    if qty <= 0:
+                        log_error("Position size is zero; check .env/config or equity.")
+                        return
+                    
+                    # Calculate position targets
+                    sl_price = px * (1.0 - stop_loss_percent / 100.0)
+                    tp_price = px * (1.0 + take_profit_percent / 100.0)
+                    
+                    log_order(f"📈 ENTERING LONG POSITION:")
+                    log_order(f"  Entry Price:    ${px:.2f}")
+                    log_order(f"  Quantity:       {qty} {instrument}")
+                    log_order(f"  Stop Loss:      ${sl_price:.2f}")
+                    log_order(f"  Take Profit:    ${tp_price:.2f}")
+                    
+                    order_result = await place_with_repricing(client, instrument, True, qty, px, reprice_interval_sec, reprice_step_percent)
+                    if order_result is not None:
+                        in_position = True
+                        position_is_long = True
+                        entry_price = px
+                        log_fill(f"✅ LONG POSITION ENTERED: {qty} {instrument} @ ${px:.2f}")
+                        # Place exits and wait for result
+                        outcome, loss_usd = await place_exits_and_wait(client, instrument, True, qty, entry_price, sl_price, tp_price)
+                        if outcome == "tp":
+                            log_info("🏆 TARGET REACHED - BOT STOPPING COMPLETELY!")
+                            return
+                        else:
+                            # SL hit or ambiguous; rearm triggers
+                            realized_pnl_usd -= loss_usd
+                            log_pnl(f"Cumulative loss: ${-realized_pnl_usd:.2f} / max ${max_loss_usd:.2f}")
+                            if -realized_pnl_usd >= max_loss_usd:
+                                log_error("Max cumulative loss reached. Stopping.")
+                                return
+                            log_info("Stop loss/ambiguous exit detected, rearming triggers...")
+                            in_position = False
+                            position_is_long = None
+                            entry_price = None
+                    else:
+                        log_error("Failed to enter LONG position - order placement failed")
+                        continue
+                    
+                elif px <= sell_trigger:
+                    log_price(f"🔥 SELL TRIGGER HIT! Price: ${px:.2f} <= ${sell_trigger:.2f}")
+                    equity = client.get_equity_usd(balance_check_address)
+                    log_info(f"Current equity: ${equity:.2f}")
+                    notional = compute_position_size_usd(size_mode, size_percent, size_usd, equity)
+                    raw_qty = compute_qty_from_usd(notional, px, leverage)
+                    qty = round_to_eth_precision(raw_qty) if instrument == "ETH" else round_qty(raw_qty)
+                    if qty <= 0:
+                        log_error("Position size is zero; check .env/config or equity.")
+                        return
+                    
+                    # Calculate position targets
+                    sl_price = px * (1.0 + stop_loss_percent / 100.0)
+                    tp_price = px * (1.0 - take_profit_percent / 100.0)
+                    
+                    log_order(f"📉 ENTERING SHORT POSITION:")
+                    log_order(f"  Entry Price:    ${px:.2f}")
+                    log_order(f"  Quantity:       {qty} {instrument}")
+                    log_order(f"  Stop Loss:      ${sl_price:.2f}")
+                    log_order(f"  Take Profit:    ${tp_price:.2f}")
+                    
+                    order_result = await place_with_repricing(client, instrument, False, qty, px, reprice_interval_sec, reprice_step_percent)
+                    if order_result is not None:
+                        in_position = True
+                        position_is_long = False
+                        entry_price = px
+                        log_fill(f"✅ SHORT POSITION ENTERED: {qty} {instrument} @ ${px:.2f}")
+                        # Place exits and wait for result
+                        outcome, loss_usd = await place_exits_and_wait(client, instrument, False, qty, entry_price, sl_price, tp_price)
+                        if outcome == "tp":
+                            log_info("🏆 TARGET REACHED - BOT STOPPING COMPLETELY!")
+                            return
+                        else:
+                            # SL hit or ambiguous; rearm triggers
+                            realized_pnl_usd -= loss_usd
+                            log_pnl(f"Cumulative loss: ${-realized_pnl_usd:.2f} / max ${max_loss_usd:.2f}")
+                            if -realized_pnl_usd >= max_loss_usd:
+                                log_error("Max cumulative loss reached. Stopping.")
+                                return
+                            log_info("Stop loss/ambiguous exit detected, rearming triggers...")
+                            in_position = False
+                            position_is_long = None
+                            entry_price = None
+                    else:
+                        log_error("Failed to enter SHORT position - order placement failed")
+                        continue
+            else:
+                # No mid-loop TP/SL handling here; exits are managed by place_exits_and_wait
+                await asyncio.sleep(1.0)
+
+            await asyncio.sleep(1.0)  # Check every 1 second instead of 0.5
+    except GracefulExit:
+        log_info("Received shutdown signal. Cancelling open orders and exiting...")
+    finally:
+        client.cancel_all()
+        log_info("Bot stopped.")
+
+
+if __name__ == "__main__":
+    asyncio.run(run_bot())
