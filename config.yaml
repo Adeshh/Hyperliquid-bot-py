@@ -1,6 +1,6 @@
 # Trading session configuration
 session:
-  start_time_ist: "15:34"          # 24h format HH:MM (IST)
+  start_time_ist: "11:11"          # 24h format HH:MM (IST)
   stop_time_ist: "23:00"           # 24h format HH:MM (IST)
   instrument: "ETH"                # BTC, ETH, SOL etc. (perp symbol per SDK conventions)
   testnet: true                    # true = use Hyperliquid testnet; false = mainnet
@@ -12,7 +12,7 @@ session:
 # Risk and sizing
 risk:
   leverage: 5                      # 10, 15, 40 etc
-  max_loss_usd: 5              # stop when reached (<=)
+  max_loss_usd: 0.2              # stop when reached (<=)
   position_size_mode: "fixed_usd"  # percent_equity or fixed_usd
   position_size_percent: 10.0       # use up to 2% of equity per entry
   position_size_usd: 10.0           # used only if mode == fixed_usd
@@ -27,7 +27,7 @@ strategy:
 execution:
   order_type: "limit"              # limit or market
   max_slippage_percent: 0.05      # for market orders
-  reprice_interval_sec: 1         # repricing cadence for limit orders
+  reprice_interval_sec: 2         # repricing cadence for limit orders
   reprice_step_percent: 0.05       # 0.05% each reprice
 
 # Credentials (fill these in; DO NOT COMMIT REAL KEYS)
