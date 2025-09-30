@@ -1,34 +1,33 @@
 # Trading session configuration
 session:
-  start_time_ist: "11:11"          # 24h format HH:MM (IST)
+  start_time_ist: "13:27"          # 24h format HH:MM (IST)
   stop_time_ist: "23:00"           # 24h format HH:MM (IST)
   instrument: "ETH"                # BTC, ETH, SOL etc. (perp symbol per SDK conventions)
   testnet: true                    # true = use Hyperliquid testnet; false = mainnet
-  session.testnet: true
+  session.testnet: false
   # Endpoints (for reference)
   # Mainnet API URL: provided by SDK constants
   # Testnet API URL: provided by SDK constants
 
 # Risk and sizing
 risk:
-  leverage: 5                      # 10, 15, 40 etc
-  max_loss_usd: 0.2              # stop when reached (<=)
-  position_size_mode: "fixed_usd"  # percent_equity or fixed_usd
-  position_size_percent: 10.0       # use up to 2% of equity per entry
-  position_size_usd: 10.0           # used only if mode == fixed_usd
+  leverage: 1                     # Leverage multiplier (e.g., 5x, 10x, 20x)
+  max_loss_usd: 2              # stop when cumulative loss reaches this amount
+  position_value_usd: 12.0        # Fixed position value in USD (multiplied by leverage)
 
 # Strategy parameters
 strategy:
-  buffer_percent: 0.1             # entry trigger buffer from P
+  buffer_percent: 0.05             # entry trigger buffer from P
   stop_loss_percent: 0.1         # SL distance from entry
   take_profit_percent: 1.67        # TP distance from entry; bot stops if reached
 
 # Execution controls
 execution:
   order_type: "limit"              # limit or market
-  max_slippage_percent: 0.05      # for market orders
-  reprice_interval_sec: 2         # repricing cadence for limit orders
+  max_slippage_percent: 0.02      # for market orders
+  reprice_interval_sec: 15         # repricing cadence for limit orders
   reprice_step_percent: 0.05       # 0.05% each reprice
+  settle_wait_sec: 7.0            # wait after entry before verifying exits (API->main acct reflection)
 
 # Credentials (fill these in; DO NOT COMMIT REAL KEYS)
 # credentials:

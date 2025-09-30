@@ -178,7 +178,11 @@ class HLClient:
             return self._position_cache.get(cache_key, 0.0)
             
         try:
-            st = self.info.user_state(self.balance_check_address)
+            # For API wallet setups, positions may be in the main account (balance_check_address)
+            # while trades are executed through the API wallet (wallet_address)
+            position_check_address = self.balance_check_address
+            log_debug(f"Fetching position for {coin} from position account: {position_check_address}")
+            st = self.info.user_state(position_check_address)
             positions = st.get("assetPositions", []) if isinstance(st, dict) else []
             szi = 0.0
             for ap in positions:
@@ -186,6 +190,8 @@ class HLClient:
                 if pos.get("coin") == coin:
                     szi = float(pos.get("szi", 0.0))
                     break
+            
+            log_debug(f"Position check result: {szi:.6f} {coin} from account {position_check_address}")
             
             # Cache the result
             self._position_cache[cache_key] = szi
@@ -213,7 +219,9 @@ class HLClient:
     def is_order_open(self, oid: int) -> bool:
         try:
             if hasattr(self.info, "open_orders"):
-                oo = self.info.open_orders(self.wallet_address)
+                # Check open orders from the MAIN/POSITION account (not API wallet)
+                query_address = self.balance_check_address
+                oo = self.info.open_orders(query_address)
                 if isinstance(oo, list):
                     for o in oo:
                         if (o.get("oid") or o.get("orderId") or o.get("order_id")) == oid:
@@ -360,28 +368,14 @@ class HLClient:
 
     def cancel_all(self):
         try:
-            log_info("Cancelling all open orders...")
-            # Check if cancel_all exists
-            if hasattr(self.exchange, "cancel_all"):
-                return self.exchange.cancel_all()
-            # Try bulk cancel variants commonly available in SDK
-            if hasattr(self.exchange, "bulk_cancel"):
+            log_info(f"Cancelling all open orders for main account {self.balance_check_address} using API wallet {self.wallet_address}...")
+            # Always drive cancellation by enumerating open orders on the MAIN account,
+            # then cancelling each by oid via the API wallet (which is authorized).
+            if hasattr(self.info, "open_orders") and hasattr(self.exchange, "cancel"):
                 try:
-                    return self.exchange.bulk_cancel()
-                except TypeError:
-                    # Some SDK versions may require arguments. Best-effort fallback via info API
-                    pass
-            if hasattr(self.exchange, "bulk_cancel_by_cloid"):
-                try:
-                    return self.exchange.bulk_cancel_by_cloid([])
-                except TypeError:
-                    pass
-            # Last resort: fetch open orders and cancel individually if possible
-            try:
-                if hasattr(self.info, "open_orders"):
-                    oo = self.info.open_orders(self.wallet_address)
-                    log_debug(f"Open orders: {oo}")
-                    if isinstance(oo, list) and hasattr(self.exchange, "cancel"):
+                    oo = self.info.open_orders(self.balance_check_address)
+                    log_debug(f"Open orders (main account): {oo}")
+                    if isinstance(oo, list):
                         for o in oo:
                             coin = o.get("coin") or o.get("asset")
                             is_buy = o.get("isBuy") if "isBuy" in o else o.get("is_buy")
@@ -390,11 +384,23 @@ class HLClient:
                                 try:
                                     self.exchange.cancel(coin, bool(is_buy), oid)
                                 except Exception as ce:
-                                    log_debug(f"Cancel failed for {coin} {oid}: {ce}")
+                                    log_debug(f"Cancel failed for {coin} oid={oid}: {ce}")
                         return True
-            except Exception as e:
-                log_debug(f"Fallback cancel via open_orders failed: {e}")
-            log_error("No cancel method found on exchange")
+                except Exception as e:
+                    log_debug(f"Cancel-by-list failed: {e}")
+            # If we couldn't enumerate or cancel individually, attempt generic cancel_all as a last resort
+            # (some SDKs may scope this to the linked main account automatically).
+            if hasattr(self.exchange, "cancel_all"):
+                try:
+                    return self.exchange.cancel_all()
+                except Exception as e:
+                    log_debug(f"Generic cancel_all failed: {e}")
+            if hasattr(self.exchange, "bulk_cancel"):
+                try:
+                    return self.exchange.bulk_cancel()
+                except Exception as e:
+                    log_debug(f"bulk_cancel failed: {e}")
+            log_error("Unable to cancel open orders - no working cancellation method")
             return None
         except Exception as e:
             log_error(f"Error cancelling orders: {e}")
@@ -406,15 +412,10 @@ async def wait_until(ts_utc: datetime):
         await asyncio.sleep(0.5)
 
 
-def compute_position_size_usd(position_size_mode: str, position_size_percent: float, position_size_usd: float, equity_usd: float) -> float:
-    if position_size_mode == "fixed_usd":
-        size = max(0.0, position_size_usd)
-        log_debug(f"Using fixed USD size: ${size}")
-        return size
-        
-    percent = max(0.0, min(98.0, position_size_percent))
-    size = equity_usd * (percent / 100.0)
-    log_debug(f"Using {percent}% of ${equity_usd} equity = ${size}")
+def compute_position_size_usd(position_value_usd: float) -> float:
+    """Calculate position size using fixed USD value"""
+    size = max(0.0, position_value_usd)
+    log_debug(f"Using fixed position value: ${size}")
     return size
 
 
@@ -497,8 +498,20 @@ async def place_with_repricing(client: HLClient, coin: str, is_buy: bool, sz: fl
         if price <= 0:
             log_error(f"Invalid price {price} during repricing, stopping")
             return None
+            
+        # Check if order filled before waiting
+        if not client.is_order_open(oid):
+            # Use cached position data to avoid extra API call
+            pos_szi = client.get_position_szi(coin, max_age_seconds=5.0)
+            log_debug(f"oid={oid} no longer open; current position szi={pos_szi}")
+            log_fill(f"Order oid={oid} filled")
+            return {"filled": True, "oid": oid}
+            
+        # Wait for reprice interval
+        log_debug(f"Waiting {reprice_interval_sec}s before repricing oid={oid}")
         await asyncio.sleep(reprice_interval_sec)
-        # If order no longer open, confirm via position delta and stop
+        
+        # Check again after waiting (order might have filled during sleep)
         if not client.is_order_open(oid):
             # Use cached position data to avoid extra API call
             pos_szi = client.get_position_szi(coin, max_age_seconds=5.0)
@@ -511,44 +524,101 @@ async def place_with_repricing(client: HLClient, coin: str, is_buy: bool, sz: fl
         # round to tick
         new_price = round_to_eth_tick(new_price) if coin == "ETH" else float(format_price_size(new_price, 2))
         try:
-            # Always use cancel+replace approach for reliability
-            if hasattr(client.exchange, "cancel"):
+            # Try to modify the existing order first (preferred method)
+            if hasattr(client.exchange, "modify_order"):
                 try:
-                    client.exchange.cancel(coin, is_buy, oid)
-                    log_debug(f"Cancelled order oid={oid} for repricing")
-                except Exception as ce:
-                    log_error(f"Cancel failed for oid={oid}: {ce}")
-                    # If cancel failed but order vanished, treat as filled
+                    client.exchange.modify_order(
+                        oid=oid,
+                        name=coin,
+                        is_buy=is_buy,
+                        sz=sz,
+                        limit_px=new_price,
+                        order_type={"limit": {"tif": "Gtc"}},
+                        reduce_only=False,
+                    )
+                    log_order(f"Modified order oid={oid}: ${price:.2f} -> ${new_price:.2f}")
+                    price = new_price
+                except Exception as me:
+                    log_error(f"Modify failed for oid={oid}: {me}")
+                    # Check if order filled during modify attempt
                     if not client.is_order_open(oid):
-                        log_fill(f"Order oid={oid} filled during cancel attempt")
+                        log_fill(f"Order oid={oid} filled during modify attempt")
                         return {"filled": True, "oid": oid}
-                    return None
+                    # Fallback to cancel+replace if modify fails
+                    log_debug("Falling back to cancel+replace method")
+                    if hasattr(client.exchange, "cancel"):
+                        try:
+                            client.exchange.cancel(coin, is_buy, oid)
+                            log_debug(f"Cancelled order oid={oid} for repricing fallback")
+                        except Exception as ce:
+                            log_error(f"Cancel fallback failed for oid={oid}: {ce}")
+                            return None
+                        
+                        # Small delay to ensure cancel is processed
+                        await asyncio.sleep(0.1)
+                        
+                        # Place replacement order
+                        resp2 = client.place_limit(coin, is_buy, sz, new_price, reduce_only=False)
+                        if not (isinstance(resp2, dict) and resp2.get("status") == "ok"):
+                            log_error(f"Reprice replace failed: {resp2}")
+                            return None
+                        data2 = resp2.get("response", {}).get("data", {})
+                        statuses2 = data2.get("statuses", [])
+                        if not statuses2 or not isinstance(statuses2[0], dict):
+                            log_error(f"Unexpected response structure: {resp2}")
+                            return None
+                            
+                        if "resting" not in statuses2[0]:
+                            # If immediately filled, treat as success
+                            log_fill("Replacement order filled immediately during repricing")
+                            return {"filled": True, "oid": oid}
+                            
+                        oid = statuses2[0]["resting"]["oid"]
+                        log_order(f"Repriced (cancel+replace fallback) new oid={oid}: ${price:.2f} -> ${new_price:.2f}")
+                        price = new_price
+                    else:
+                        log_error("No cancel method available for fallback")
+                        return None
             else:
-                log_error("No cancel method available for repricing")
-                return None
+                # Fallback to cancel+replace if modify_order not available
+                log_debug("modify_order not available, using cancel+replace")
+                if hasattr(client.exchange, "cancel"):
+                    try:
+                        client.exchange.cancel(coin, is_buy, oid)
+                        log_debug(f"Cancelled order oid={oid} for repricing")
+                    except Exception as ce:
+                        log_error(f"Cancel failed for oid={oid}: {ce}")
+                        # If cancel failed but order vanished, treat as filled
+                        if not client.is_order_open(oid):
+                            log_fill(f"Order oid={oid} filled during cancel attempt")
+                            return {"filled": True, "oid": oid}
+                        return None
+                else:
+                    log_error("No cancel method available for repricing")
+                    return None
+                    
+                # Small delay to ensure cancel is processed
+                await asyncio.sleep(0.1)
                 
-            # Small delay to ensure cancel is processed
-            await asyncio.sleep(0.1)
-            
-            # Place replacement order
-            resp2 = client.place_limit(coin, is_buy, sz, new_price, reduce_only=False)
-            if not (isinstance(resp2, dict) and resp2.get("status") == "ok"):
-                log_error(f"Reprice replace failed: {resp2}")
-                return None
-            data2 = resp2.get("response", {}).get("data", {})
-            statuses2 = data2.get("statuses", [])
-            if not statuses2 or not isinstance(statuses2[0], dict):
-                log_error(f"Unexpected response structure: {resp2}")
-                return None
-                
-            if "resting" not in statuses2[0]:
-                # If immediately filled, treat as success
-                log_fill("Replacement order filled immediately during repricing")
-                return {"filled": True, "oid": oid}
-                
-            oid = statuses2[0]["resting"]["oid"]
-            log_order(f"Repriced (cancel+replace) new oid={oid}: {price:.2f} -> {new_price:.2f}")
-            price = new_price
+                # Place replacement order
+                resp2 = client.place_limit(coin, is_buy, sz, new_price, reduce_only=False)
+                if not (isinstance(resp2, dict) and resp2.get("status") == "ok"):
+                    log_error(f"Reprice replace failed: {resp2}")
+                    return None
+                data2 = resp2.get("response", {}).get("data", {})
+                statuses2 = data2.get("statuses", [])
+                if not statuses2 or not isinstance(statuses2[0], dict):
+                    log_error(f"Unexpected response structure: {resp2}")
+                    return None
+                    
+                if "resting" not in statuses2[0]:
+                    # If immediately filled, treat as success
+                    log_fill("Replacement order filled immediately during repricing")
+                    return {"filled": True, "oid": oid}
+                    
+                oid = statuses2[0]["resting"]["oid"]
+                log_order(f"Repriced (cancel+replace) new oid={oid}: ${price:.2f} -> ${new_price:.2f}")
+                price = new_price
         except Exception as e:
             log_error(f"Reprice step failed for oid={oid}: {e}")
             # Check if filled in the meantime
@@ -559,21 +629,11 @@ async def place_with_repricing(client: HLClient, coin: str, is_buy: bool, sz: fl
     log_error(f"Repricing timed out for oid={oid}")
     return None
 
-async def place_exits_and_wait(client: HLClient, coin: str, position_is_long: bool, qty: float, entry_px: float, sl_px: float, tp_px: float, poll_interval: float = 1.5):
-    # Ensure we actually have a position and get its side from the exchange (source of truth)
-    max_wait_detect = 5
-    actual_side = None
-    for _ in range(max_wait_detect):
-        szi = client.get_position_szi(coin)
-        if abs(szi) > 0:
-            actual_side = "long" if szi > 0 else "short"
-            break
-        await asyncio.sleep(poll_interval)
-    if actual_side is None:
-        log_error("No live position detected after entry; skipping exits")
-        return "ambiguous", 0.0
+async def place_exits_and_wait(client: HLClient, coin: str, position_is_long: bool, qty: float, entry_px: float, sl_px: float, tp_px: float, poll_interval: float = 1.5, settle_wait_sec: float = 2.0):
+    # Avoid reliance on immediate position reflection; use the intended side to place exits now
+    actual_side = "long" if position_is_long else "short"
 
-    # Build exits according to ACTUAL position side
+    # Build exits according to intended position side
     if actual_side == "long":
         tp_oid = client.place_exit(coin, False, qty, tp_px, tpsl="tp")  # sell tp
         sl_oid = client.place_exit(coin, False, qty, sl_px, tpsl="sl")  # sell sl
@@ -581,6 +641,22 @@ async def place_exits_and_wait(client: HLClient, coin: str, position_is_long: bo
         tp_oid = client.place_exit(coin, True, qty, tp_px, tpsl="tp")   # buy tp
         sl_oid = client.place_exit(coin, True, qty, sl_px, tpsl="sl")   # buy sl
     log_debug(f"Exit oids -> TP: {tp_oid}, SL: {sl_oid}")
+    
+    # Wait for position to settle in main account after API wallet trade
+    await asyncio.sleep(settle_wait_sec)
+    
+    # Verify we still have the position after placing exits (with retries)
+    for attempt in range(3):
+        post_exit_szi = client.get_position_szi(coin, max_age_seconds=0.0)
+        log_debug(f"Position verification attempt {attempt + 1}/3: {post_exit_szi:.6f} {coin}")
+        if abs(post_exit_szi) > 0:
+            log_debug(f"Position confirmed after exits: {post_exit_szi:.6f} {coin}")
+            break
+        if attempt < 2:  # Don't sleep after last attempt
+            await asyncio.sleep(1.0)
+    else:
+        log_error("Position not found after placing exits - may indicate account setup issue")
+        return "ambiguous", 0.0
 
     # If exits rejected (e.g., reduce-only would increase), retry a few times with fresh side read
     retries = 3
@@ -606,30 +682,46 @@ async def place_exits_and_wait(client: HLClient, coin: str, position_is_long: bo
     elif sl_oid is None:
         log_error("Failed to place SL order; only TP active")
     
-    # Poll until one fills
+    # Poll until one fills - ONLY check order status, ignore position reads for exit detection
     while True:
         await asyncio.sleep(poll_interval)
-        szi = client.get_position_szi(coin)
-        # If flat -> one of the exits filled; infer TP/SL by current price relative to targets
-        if abs(szi) == 0:
-            px = client.get_mark_price(coin)
-            if actual_side == "long":
-                # For long positions: TP is above entry, SL is below entry
-                tp_threshold = round_to_eth_tick(tp_px) if coin == "ETH" else tp_px
-                if px >= tp_threshold:
-                    return "tp", 0.0
-                else:
-                    loss = compute_trade_loss_usd(True, entry_px, sl_px, qty)
-                    return "sl", loss
+        
+        # Check exit order status - this is the ONLY reliable way to detect exits
+        tp_open = tp_oid is not None and client.is_order_open(tp_oid)
+        sl_open = sl_oid is not None and client.is_order_open(sl_oid)
+        
+        log_debug(f"Exit order status check: TP open={tp_open}, SL open={sl_open}")
+
+        # If one exit closed, that exit triggered - cancel the other
+        if tp_open and not sl_open:
+            # SL triggered (SL order no longer open)
+            log_order("SL order closed - SL triggered, cancelling TP order")
+            client.cancel_order(coin, False if actual_side == "long" else True, tp_oid)
+            loss = compute_trade_loss_usd(actual_side == "long", entry_px, sl_px, qty)
+            return "sl", loss
+            
+        if sl_open and not tp_open:
+            # TP triggered (TP order no longer open)
+            log_order("TP order closed - TP triggered, cancelling SL order")
+            client.cancel_order(coin, False if actual_side == "long" else True, sl_oid)
+            return "tp", 0.0
+
+        # If both orders still open, position is still active - continue waiting
+        if tp_open and sl_open:
+            # Verify position still exists (should be non-zero)
+            szi = client.get_position_szi(coin, max_age_seconds=0.5)
+            if abs(szi) == 0:
+                log_error(f"Both exits open but position reads flat ({szi:.6f}) - possible exchange lag")
+                # Wait longer before checking again
+                await asyncio.sleep(3.0)
             else:
-                # For short positions: TP is below entry, SL is above entry
-                tp_threshold = round_to_eth_tick(tp_px) if coin == "ETH" else tp_px
-                if px <= tp_threshold:
-                    return "tp", 0.0
-                else:
-                    loss = compute_trade_loss_usd(False, entry_px, sl_px, qty)
-                    return "sl", loss
-        # Otherwise still in position; continue waiting
+                log_debug(f"Position still active: {szi:.4f} {coin}, both exits monitoring")
+            continue
+
+        # If both orders closed (both vanished), this shouldn't happen
+        if not tp_open and not sl_open:
+            log_error("Both TP and SL orders disappeared - treating as ambiguous")
+            return "ambiguous", 0.0
 
 
 async def run_bot():
@@ -648,11 +740,13 @@ async def run_bot():
     
     # Use main account address for balance checking if provided, otherwise use API wallet address
     balance_check_address = main_account_address if main_account_address else account_address
-    log_info(f"Using API wallet: {account_address}")
+    log_info(f"Using API wallet for trading: {account_address}")
     if main_account_address:
-        log_info(f"Checking balance from main account: {main_account_address}")
+        log_info(f"Using main account for positions/balance: {main_account_address}")
+        log_info(f"SETUP: API wallet ({account_address}) trades on behalf of main account ({main_account_address})")
     else:
-        log_info(f"Checking balance from API wallet: {account_address}")
+        log_info(f"Using same wallet for trading and positions: {account_address}")
+        log_info(f"SETUP: Single wallet setup - all operations on {account_address}")
 
     # Session and toggles: .env first, fallback to config.yaml
     start_time_ist = os.getenv("HL_START_TIME_IST") or cfg.get("session", {}).get("start_time_ist", "19:00")
@@ -663,9 +757,7 @@ async def run_bot():
     # Risk and sizing
     leverage = env_int("HL_LEVERAGE", int(cfg.get("risk", {}).get("leverage", 10)))
     max_loss_usd = env_float("HL_MAX_LOSS_USD", float(cfg.get("risk", {}).get("max_loss_usd", 100.0)))
-    size_mode = os.getenv("HL_SIZE_MODE") or cfg.get("risk", {}).get("position_size_mode", "percent_equity")
-    size_percent = env_float("HL_SIZE_PERCENT", float(cfg.get("risk", {}).get("position_size_percent", 2.0)))
-    size_usd = env_float("HL_SIZE_USD", float(cfg.get("risk", {}).get("position_size_usd", 0.0)))
+    position_value_usd = env_float("HL_POSITION_VALUE_USD", float(cfg.get("risk", {}).get("position_value_usd", 50.0)))
 
     # Strategy
     buffer_percent = env_float("HL_BUFFER_PERCENT", float(cfg.get("strategy", {}).get("buffer_percent", 3.0)))
@@ -675,10 +767,12 @@ async def run_bot():
     # Execution
     reprice_interval_sec = env_int("HL_REPRICE_INTERVAL_SEC", int(cfg.get("execution", {}).get("reprice_interval_sec", 2)))
     reprice_step_percent = env_float("HL_REPRICE_STEP_PERCENT", float(cfg.get("execution", {}).get("reprice_step_percent", 0.05)))
+    # Position settlement wait after entry before verifying exits (to account for API->main account reflection)
+    settle_wait_sec = env_float("HL_SETTLE_WAIT_SEC", float(cfg.get("execution", {}).get("settle_wait_sec", 2.0)))
 
     # Log config
     log_info(f"Trading {instrument} with {leverage}x leverage")
-    log_info(f"Position sizing: {size_mode} ({size_percent}% equity or ${size_usd})")
+    log_info(f"Position value: ${position_value_usd} USD")
     log_info(f"Buffer: {buffer_percent}%, SL: {stop_loss_percent}%, TP: {take_profit_percent}%")
     log_info(f"Max loss: ${max_loss_usd}")
     log_info(f"Reprice every {reprice_interval_sec}s by {reprice_step_percent}%")
@@ -739,11 +833,12 @@ async def run_bot():
             px = client.get_mark_price(instrument, max_age_seconds=2.0)
             
             # Source-of-truth guard: sync in_position with exchange each loop (cached)
-            szi_now = client.get_position_szi(instrument, max_age_seconds=3.0)
+            szi_now = client.get_position_szi(instrument, max_age_seconds=1.5)
             if abs(szi_now) > 0:
                 if not in_position:
                     in_position = True
                     position_is_long = True if szi_now > 0 else False
+                    entry_order_placed = True  # Block new entries when position exists
                     log_info(f"Detected existing live position on exchange: {'LONG' if position_is_long else 'SHORT'} size={abs(szi_now)}")
             else:
                 # Position is flat on exchange, reset local state
@@ -761,13 +856,11 @@ async def run_bot():
                     client.clear_cache()  # Clear cache to get fresh data
                     entry_order_placed = True  # Mark that we're placing an entry order
                     log_price(f"🔥 BUY TRIGGER HIT! Price: ${px:.2f} >= ${buy_trigger:.2f}")
-                    equity = client.get_equity_usd(balance_check_address, max_age_seconds=10.0)
-                    log_info(f"Current equity: ${equity:.2f}")
-                    notional = compute_position_size_usd(size_mode, size_percent, size_usd, equity)
+                    notional = compute_position_size_usd(position_value_usd)
                     raw_qty = compute_qty_from_usd(notional, px, leverage)
                     qty = round_to_eth_precision(raw_qty) if instrument == "ETH" else round_qty(raw_qty)
                     if qty <= 0:
-                        log_error("Position size is zero; check .env/config or equity.")
+                        log_error("Position size is zero; check .env/config position_value_usd.")
                         entry_order_placed = False  # Reset flag on error
                         return
                     
@@ -781,6 +874,8 @@ async def run_bot():
                     log_order(f"  Stop Loss:      ${sl_price:.2f}")
                     log_order(f"  Take Profit:    ${tp_price:.2f}")
                     
+                    # ENTRY MUTEX: prevent concurrent entries while repricing
+                    entry_order_placed = True
                     order_result = await place_with_repricing(client, instrument, True, qty, px, reprice_interval_sec, reprice_step_percent)
                     if order_result is not None:
                         in_position = True
@@ -788,7 +883,7 @@ async def run_bot():
                         entry_price = px
                         log_fill(f"✅ LONG POSITION ENTERED: {qty} {instrument} @ ${px:.2f}")
                         # Place exits and wait for result
-                        outcome, loss_usd = await place_exits_and_wait(client, instrument, True, qty, entry_price, sl_price, tp_price)
+                        outcome, loss_usd = await place_exits_and_wait(client, instrument, True, qty, entry_price, sl_price, tp_price, settle_wait_sec=settle_wait_sec)
                         if outcome == "tp":
                             log_info("🏆 TARGET REACHED - BOT STOPPING COMPLETELY!")
                             return
@@ -799,11 +894,34 @@ async def run_bot():
                             if -realized_pnl_usd >= max_loss_usd:
                                 log_error("Max cumulative loss reached. Stopping.")
                                 return
-                            log_info("Stop loss/ambiguous exit detected, rearming triggers...")
-                            in_position = False
-                            position_is_long = None
-                            entry_price = None
-                            entry_order_placed = False  # Reset flag to allow new entries
+                            log_info("Stop loss/ambiguous exit detected, cooling down before rearming triggers...")
+                            # Add cooldown to prevent immediate re-entry
+                            await asyncio.sleep(5.0)
+                            
+                            # CRITICAL: Verify position is actually flat before allowing re-entry
+                            # Wait a bit longer and check multiple times to be absolutely sure
+                            await asyncio.sleep(2.0)
+                            
+                            # Check position multiple times with fresh reads
+                            position_checks = []
+                            for check_num in range(3):
+                                await asyncio.sleep(1.0)  # 1 second between checks
+                                fresh_szi = client.get_position_szi(instrument, max_age_seconds=0.0)
+                                position_checks.append(fresh_szi)
+                                log_debug(f"Position verification check {check_num + 1}/3: {fresh_szi:.6f} {instrument}")
+                            
+                            # All checks must be zero to allow re-entry
+                            if any(abs(szi) > 0 for szi in position_checks):
+                                non_zero_checks = [szi for szi in position_checks if abs(szi) > 0]
+                                log_error(f"Position still exists after exit (checks: {non_zero_checks}), staying in position mode")
+                                # Don't reset flags - keep in position mode
+                                continue
+                            else:
+                                log_info(f"Position confirmed flat after {len(position_checks)} checks, allowing re-entry")
+                                in_position = False
+                                position_is_long = None
+                                entry_price = None
+                                entry_order_placed = False  # Reset flag to allow new entries
                     else:
                         log_error("Failed to enter LONG position - order placement failed")
                         entry_order_placed = False  # Reset flag on failure
@@ -815,13 +933,11 @@ async def run_bot():
                     client.clear_cache()  # Clear cache to get fresh data
                     entry_order_placed = True  # Mark that we're placing an entry order
                     log_price(f"🔥 SELL TRIGGER HIT! Price: ${px:.2f} <= ${sell_trigger:.2f}")
-                    equity = client.get_equity_usd(balance_check_address, max_age_seconds=10.0)
-                    log_info(f"Current equity: ${equity:.2f}")
-                    notional = compute_position_size_usd(size_mode, size_percent, size_usd, equity)
+                    notional = compute_position_size_usd(position_value_usd)
                     raw_qty = compute_qty_from_usd(notional, px, leverage)
                     qty = round_to_eth_precision(raw_qty) if instrument == "ETH" else round_qty(raw_qty)
                     if qty <= 0:
-                        log_error("Position size is zero; check .env/config or equity.")
+                        log_error("Position size is zero; check .env/config position_value_usd.")
                         entry_order_placed = False  # Reset flag on error
                         return
                     
@@ -835,6 +951,8 @@ async def run_bot():
                     log_order(f"  Stop Loss:      ${sl_price:.2f}")
                     log_order(f"  Take Profit:    ${tp_price:.2f}")
                     
+                    # ENTRY MUTEX: prevent concurrent entries while repricing
+                    entry_order_placed = True
                     order_result = await place_with_repricing(client, instrument, False, qty, px, reprice_interval_sec, reprice_step_percent)
                     if order_result is not None:
                         in_position = True
@@ -842,7 +960,7 @@ async def run_bot():
                         entry_price = px
                         log_fill(f"✅ SHORT POSITION ENTERED: {qty} {instrument} @ ${px:.2f}")
                         # Place exits and wait for result
-                        outcome, loss_usd = await place_exits_and_wait(client, instrument, False, qty, entry_price, sl_price, tp_price)
+                        outcome, loss_usd = await place_exits_and_wait(client, instrument, False, qty, entry_price, sl_price, tp_price, settle_wait_sec=settle_wait_sec)
                         if outcome == "tp":
                             log_info("🏆 TARGET REACHED - BOT STOPPING COMPLETELY!")
                             return
@@ -853,11 +971,34 @@ async def run_bot():
                             if -realized_pnl_usd >= max_loss_usd:
                                 log_error("Max cumulative loss reached. Stopping.")
                                 return
-                            log_info("Stop loss/ambiguous exit detected, rearming triggers...")
-                            in_position = False
-                            position_is_long = None
-                            entry_price = None
-                            entry_order_placed = False  # Reset flag to allow new entries
+                            log_info("Stop loss/ambiguous exit detected, cooling down before rearming triggers...")
+                            # Add cooldown to prevent immediate re-entry
+                            await asyncio.sleep(5.0)
+                            
+                            # CRITICAL: Verify position is actually flat before allowing re-entry
+                            # Wait a bit longer and check multiple times to be absolutely sure
+                            await asyncio.sleep(2.0)
+                            
+                            # Check position multiple times with fresh reads
+                            position_checks = []
+                            for check_num in range(3):
+                                await asyncio.sleep(1.0)  # 1 second between checks
+                                fresh_szi = client.get_position_szi(instrument, max_age_seconds=0.0)
+                                position_checks.append(fresh_szi)
+                                log_debug(f"Position verification check {check_num + 1}/3: {fresh_szi:.6f} {instrument}")
+                            
+                            # All checks must be zero to allow re-entry
+                            if any(abs(szi) > 0 for szi in position_checks):
+                                non_zero_checks = [szi for szi in position_checks if abs(szi) > 0]
+                                log_error(f"Position still exists after exit (checks: {non_zero_checks}), staying in position mode")
+                                # Don't reset flags - keep in position mode
+                                continue
+                            else:
+                                log_info(f"Position confirmed flat after {len(position_checks)} checks, allowing re-entry")
+                                in_position = False
+                                position_is_long = None
+                                entry_price = None
+                                entry_order_placed = False  # Reset flag to allow new entries
                     else:
                         log_error("Failed to enter SHORT position - order placement failed")
                         entry_order_placed = False  # Reset flag on failure
